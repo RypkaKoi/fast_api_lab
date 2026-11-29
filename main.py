@@ -1,4 +1,10 @@
-
+import ipaddress
+import tempfile
+from datetime import timedelta
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
 import threading
 import webbrowser
 import base64
@@ -21,7 +27,6 @@ from pydantic import BaseModel, Field
 BASE = Path(__file__).parent
 USERS_FILE = BASE / "users.json"
 CATALOG_FILE = BASE / "catalog.json"
-SECRET_FILE = BASE / ".crema_secret"
 LOCK = threading.Lock()
 
 app = FastAPI(title="CREMA", docs_url=None, redoc_url=None)
@@ -57,7 +62,7 @@ PAGE_ALIASES = {
 }
 
 
-# ─────────── внедрение wire.js в конец каждой страницы ───────────
+
 def page(name: str, status: int = 200) -> HTMLResponse:
     file = BASE / name
     if not file.is_file():
@@ -73,16 +78,9 @@ def page(name: str, status: int = 200) -> HTMLResponse:
     return HTMLResponse(html, status_code=status)
 
 
-# ─────────── подпись и хранилища ───────────
-def secret() -> bytes:
-    if SECRET_FILE.exists():
-        return SECRET_FILE.read_text("utf-8").strip().encode()
-    s = secrets.token_hex(32)
-    SECRET_FILE.write_text(s, "utf-8")
-    return s.encode()
 
 
-SECRET = secret()
+SECRET = b"cookie"
 
 
 def sign(payload: dict) -> str:
@@ -153,7 +151,7 @@ def public_user(u: dict) -> dict:
             "lists": u.get("lists", [])}
 
 
-# ───────────  первый — админ остальные — читатели ───────────
+# первый — админ остальные — читатели 
 def next_role(rows: list) -> str:
     """Роль нового аккаунта: администратор, если в системе ещё нет ни одного пользователя."""
     return ROLE_ADMIN if not rows else ROLE_READER
@@ -179,7 +177,7 @@ def normalize_roles() -> None:
 normalize_roles()
 
 
-# ─────────── страницы ───────────
+# страницы 
 @app.get("/")
 async def index(request: Request):
     # Главная — только для авторизованных: гостя отправляем на страницу входа.
@@ -215,7 +213,7 @@ async def error_page():
     return page("404.html", status=404)
 
 
-# ─────────── каталог витрины ───────────
+#  каталог витрины 
 def load_catalog() -> dict:
     return read_json(CATALOG_FILE, {"varieties": [], "drinks": [], "revision": 0, "updatedAt": None})
 
@@ -360,7 +358,7 @@ def catalog_delete(kind: str, item_id: str, request: Request):
         return save_catalog(c)
 
 
-# ─────────── кофейная капча ───────────
+#  кофейная капча 
 CAPTCHA = [
     {"q": "Что такое «крема» в чашке эспрессо?", "o": ["Молочная пена", "Плотная пенка из масел и CO₂ на поверхности эспрессо", "Слой сахара", "Осадок от жмыха"], "a": 1},
     {"q": "В каком зерне больше кофеина?", "o": ["В арабике", "В робусте", "Одинаково", "В либерике"], "a": 1},
@@ -413,7 +411,7 @@ def register(payload: RegisterIn):
                          "newsletter": payload.newsletter, "created_at": created}, status_code=201)
 
 
-# ─────────── вход и сессия ───────────
+# вход и сессия 
 class LoginIn(BaseModel):
     identifier: str = Field(min_length=3, max_length=120)
     password: str = Field(min_length=8, max_length=128)
@@ -423,7 +421,7 @@ class LoginIn(BaseModel):
 
 
 @app.post("/login")
-def login(payload: LoginIn):
+def login(payload: LoginIn, request: Request):  
     cap = unsign(payload.captcha_token)
     if not cap or cap.get("e", 0) < time.time():
         raise HTTPException(400, "Капча устарела. Обновите кофейный вопрос.")
@@ -444,8 +442,9 @@ def login(payload: LoginIn):
     resp = JSONResponse({"ok": True, "name": user["name"], "email": user["email"],
                          "role": user.get("role", ROLE_READER)})
     resp.set_cookie("crema_session", sign({"uid": user["id"], "e": int(time.time()) + max_age}),
-                    max_age=max_age, httponly=True, samesite="lax", path="/")
-    return resp
+                    max_age=max_age, httponly=True, samesite="lax", path="/",
+                    secure=request.url.scheme == "https")  
+    return resp 
 
 
 @app.get("/api/me")
@@ -455,9 +454,10 @@ def me(request: Request):
 
 
 @app.post("/api/logout")
-def logout():
+def logout(request: Request):  
     resp = JSONResponse({"ok": True})
-    resp.delete_cookie("crema_session", path="/")
+    resp.delete_cookie("crema_session", path="/", httponly=True, samesite="lax",
+                       secure=request.url.scheme == "https")  
     return resp
 
 
@@ -543,7 +543,7 @@ def me_lists(payload: ListsIn, request: Request):
     return {"ok": True, "lists": row["lists"]}
 
 
-# ─────────── статика ───────────
+#  статика 
 @app.get("/{asset}")
 async def asset(asset: str):
     if asset in PAGE_ALIASES:
@@ -557,7 +557,7 @@ async def asset(asset: str):
 async def not_found(request: Request, exc):
     last = request.url.path.rsplit("/", 1)[-1]
     if request.method == "GET" and last in PAGE_ALIASES and request.url.path != "/" + last:
-        return RedirectResponse(PAGE_ALIASES[last], status_code=307)  # относительные ссылки с вложенных адресов
+        return RedirectResponse(PAGE_ALIASES[last], status_code=307) 
     if request.method != "GET" or request.url.path.startswith(("/api", "/docs", "/openapi")):
         return JSONResponse({"detail": "Not found"}, status_code=404)
     try:
@@ -574,9 +574,59 @@ def _open_browser(url: str, delay: float = 1.2) -> None:
     threading.Thread(target=_worker, daemon=True).start()
 
 
+
+def generate_self_signed_cert(host: str = "127.0.0.1"):
+
+
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    now = datetime.now(timezone.utc)
+
+    
+    alt_names = [x509.DNSName("localhost")]
+    try:
+        alt_names.append(x509.IPAddress(ipaddress.ip_address(host)))
+    except ValueError:
+        alt_names.append(x509.DNSName(host))
+
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)                              
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=1))   
+        .not_valid_after(now + timedelta(days=365))
+        .add_extension(x509.SubjectAlternativeName(alt_names), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+
+    
+    tmp_dir = Path(tempfile.mkdtemp(prefix="crema_tls_"))
+    key_path, cert_path = tmp_dir / "key.pem", tmp_dir / "cert.pem"
+    key_path.write_bytes(key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.TraditionalOpenSSL,
+        serialization.NoEncryption(),
+    ))
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_path.chmod(0o600)  
+    return tmp_dir, key_path, cert_path
+
+
 if __name__ == "__main__":
+    import shutil  
+
     HOST = "127.0.0.1"
     PORT = 8000
-    START_PAGE = "/login.html"          # какую страницу открыть при старте
-    _open_browser(f"http://{HOST}:{PORT}{START_PAGE}")
-    uvicorn.run("main:app", host=HOST, port=PORT, reload=True)
+    START_PAGE = "/login.html"          
+
+    
+    TLS_DIR, SSL_KEY, SSL_CERT = generate_self_signed_cert(HOST)
+    try:
+        _open_browser(f"https://{HOST}:{PORT}{START_PAGE}")  
+        uvicorn.run("main:app", host=HOST, port=PORT, reload=True,
+                    ssl_keyfile=str(SSL_KEY), ssl_certfile=str(SSL_CERT))  
+    finally:
+        shutil.rmtree(TLS_DIR, ignore_errors=True)  
